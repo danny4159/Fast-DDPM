@@ -1,0 +1,8 @@
+*.npy
+*.png
+*.pyc
+*.pth
+
+data/
+exp/
+pretrained_models/
