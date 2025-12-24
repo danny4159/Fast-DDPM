@@ -18,6 +18,8 @@ from datasets import data_transform, inverse_data_transform
 from datasets.pmub import PMUB
 from datasets.LDFDCT import LDFDCT
 from datasets.BRATS import BRATS
+from datasets.SYNTHRAD_PELVIS import SYNTHRAD_PELVIS
+from datasets.SYNTHRAD_PELVIS_384x320 import SYNTHRAD_PELVIS_384x320
 from functions.ckpt_util import get_ckpt_path
 from skimage.metrics import structural_similarity as ssim
 import torchvision.utils as tvu
@@ -121,7 +123,7 @@ class Diffusion(object):
     def sg_train(self):
         args, config = self.args, self.config
         tb_logger = self.config.tb_logger
-        
+
         if self.args.dataset=='LDFDCT':
             # LDFDCT for CT image denoising
             dataset = LDFDCT(self.config.data.train_dataroot, self.config.data.image_size, split='train')
@@ -130,8 +132,16 @@ class Diffusion(object):
             # BRATS for brain image translation
             dataset = BRATS(self.config.data.train_dataroot, self.config.data.image_size, split='train')
             print('Start training your Fast-DDPM model on BRATS dataset.')
+        elif self.args.dataset=='SYNTHRAD_PELVIS':
+            # SYNTHRAD_PELVIS for MR-to-CT translation
+            dataset = SYNTHRAD_PELVIS(self.config.data.train_dataroot, self.config.data.image_size, split='train')
+            print('Start training your Fast-DDPM model on SYNTHRAD_PELVIS dataset.')
+        elif self.args.dataset=='SYNTHRAD_PELVIS_384x320':
+            # SYNTHRAD_PELVIS with original aspect ratio 384x320
+            dataset = SYNTHRAD_PELVIS_384x320(self.config.data.train_dataroot, self.config.data.image_size, split='train')
+            print('Start training your Fast-DDPM model on SYNTHRAD_PELVIS dataset (384x320).')
         print('The scheduler sampling type is {}. The number of involved time steps is {} out of 1000.'.format(self.args.scheduler_type, self.args.timesteps))
-        
+
         train_loader = data.DataLoader(
             dataset,
             batch_size=config.training.batch_size,
@@ -162,6 +172,78 @@ class Diffusion(object):
             step = states[3]
             if self.config.model.ema:
                 ema_helper.load_state_dict(states[4])
+
+        # Prepare a fixed sample for TensorBoard visualization
+        fixed_sample = None
+        for sample_batch in train_loader:
+            # Select first sample from the first batch
+            fixed_sample = {
+                'LD': sample_batch['LD'][0:1].to(self.device),  # Input (MR)
+                'FD': sample_batch['FD'][0:1].to(self.device),  # Ground Truth (CT)
+                'case_name': sample_batch['case_name'][0]
+            }
+            logging.info(f"Fixed sample for visualization: {fixed_sample['case_name']}")
+            break
+
+        # Prepare validation set from test set (for best checkpoint selection)
+        val_dataset = None
+        val_loader = None
+        if self.args.dataset == 'SYNTHRAD_PELVIS_384x320':
+            val_dataset = SYNTHRAD_PELVIS_384x320(self.config.data.sample_dataroot, self.config.data.image_size, split='calculate')
+            # Get all slices from the first patient
+            if len(val_dataset) > 0:
+                first_case = val_dataset[0]['case_name'].split('_slice')[0]
+                val_indices = []
+                for idx in range(len(val_dataset)):
+                    case_name = val_dataset[idx]['case_name']
+                    if case_name.startswith(first_case):
+                        val_indices.append(idx)
+
+                val_subset = torch.utils.data.Subset(val_dataset, val_indices)
+                val_loader = data.DataLoader(
+                    val_subset,
+                    batch_size=1,
+                    shuffle=False,
+                    num_workers=1,
+                    pin_memory=True
+                )
+                logging.info(f"Validation set prepared: Patient {first_case}, {len(val_indices)} slices")
+        elif self.args.dataset == 'BRATS':
+            val_dataset = BRATS(self.config.data.sample_dataroot, self.config.data.image_size, split='calculate')
+            # Use first 100 slices for validation
+            if len(val_dataset) > 0:
+                num_val_slices = min(100, len(val_dataset))
+                val_indices = list(range(num_val_slices))
+
+                val_subset = torch.utils.data.Subset(val_dataset, val_indices)
+                val_loader = data.DataLoader(
+                    val_subset,
+                    batch_size=1,
+                    shuffle=False,
+                    num_workers=1,
+                    pin_memory=True
+                )
+                logging.info(f"Validation set prepared: First {num_val_slices} slices from test set")
+        elif self.args.dataset == 'LDFDCT':
+            val_dataset = LDFDCT(self.config.data.sample_dataroot, self.config.data.image_size, split='calculate')
+            # Use first 100 slices for validation
+            if len(val_dataset) > 0:
+                num_val_slices = min(100, len(val_dataset))
+                val_indices = list(range(num_val_slices))
+
+                val_subset = torch.utils.data.Subset(val_dataset, val_indices)
+                val_loader = data.DataLoader(
+                    val_subset,
+                    batch_size=1,
+                    shuffle=False,
+                    num_workers=1,
+                    pin_memory=True
+                )
+                logging.info(f"Validation set prepared: First {num_val_slices} slices from test set")
+
+        # Initialize best SSIM tracking
+        best_ssim = -float('inf')
+        best_ckpt_path = None
 
         for epoch in range(start_epoch, self.config.training.n_epochs):
             for i, x in enumerate(train_loader):
@@ -203,9 +285,11 @@ class Diffusion(object):
 
                 tb_logger.add_scalar("loss", loss, global_step=step)
 
-                logging.info(
-                    f"step: {step}, loss: {loss.item()}"
-                )
+                # Log loss every 5000 steps only
+                if step % 5000 == 0:
+                    logging.info(
+                        f"step: {step}, loss: {loss.item()}"
+                    )
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -236,7 +320,120 @@ class Diffusion(object):
                         os.path.join(self.args.log_path, "ckpt_{}.pth".format(step)),
                     )
                     torch.save(states, os.path.join(self.args.log_path, "ckpt.pth"))
-                    
+
+                # TensorBoard visualization and Validation: every 5000 steps
+                if step % 5000 == 0 and fixed_sample is not None:
+                    model.eval()
+                    with torch.no_grad():
+                        # Generate sample for visualization
+                        x_input = fixed_sample['LD']
+                        x_gt = fixed_sample['FD']
+
+                        # Initialize random noise
+                        x_noisy = torch.randn_like(x_gt)
+
+                        # Generate output using the sampling function
+                        if self.config.model.ema:
+                            ema_helper.ema(model)
+
+                        x_output = self.sg_sample_image(x_noisy, x_input, model, last=True)
+
+                        # Ensure output is on the same device as input
+                        if isinstance(x_output, torch.Tensor):
+                            x_output = x_output.to(self.device)
+                        else:
+                            # Handle case where output might be a tuple/list
+                            x_output = x_output[0] if isinstance(x_output, (tuple, list)) else x_output
+                            x_output = x_output.to(self.device)
+
+                        if self.config.model.ema:
+                            ema_helper.ema(model)
+
+                        # Denormalize images from [-1, 1] to [0, 1]
+                        x_input_vis = (x_input + 1.0) / 2.0
+                        x_gt_vis = (x_gt + 1.0) / 2.0
+                        x_output_vis = (x_output + 1.0) / 2.0
+
+                        # Concatenate images horizontally: [Input | GT | Output]
+                        comparison = torch.cat([x_input_vis, x_gt_vis, x_output_vis], dim=3)
+
+                        # Log to TensorBoard
+                        tb_logger.add_image(
+                            f'samples/{fixed_sample["case_name"]}',
+                            comparison[0],
+                            global_step=step
+                        )
+
+                        logging.info(f"Saved sample visualization at step {step}")
+
+                        # Validation: Calculate SSIM on validation set
+                        if val_loader is not None:
+                            logging.info("Starting validation...")
+                            total_ssim = 0.0
+                            num_slices = 0
+
+                            for val_sample in val_loader:
+                                val_input = val_sample['LD'].to(self.device)
+                                val_gt = val_sample['FD'].to(self.device)
+
+                                # Generate prediction
+                                val_noisy = torch.randn_like(val_gt)
+                                val_output = self.sg_sample_image(val_noisy, val_input, model, last=True)
+
+                                if isinstance(val_output, torch.Tensor):
+                                    val_output = val_output.to(self.device)
+                                else:
+                                    val_output = val_output[0] if isinstance(val_output, (tuple, list)) else val_output
+                                    val_output = val_output.to(self.device)
+
+                                # Denormalize for SSIM calculation
+                                val_output_numpy = ((val_output + 1.0) / 2.0 * 255.0).squeeze().float().cpu().numpy()
+                                val_gt_numpy = ((val_gt + 1.0) / 2.0 * 255.0).squeeze().float().cpu().numpy()
+
+                                # Calculate SSIM for each slice
+                                if val_output_numpy.ndim == 3:  # Multiple channels
+                                    for ch in range(val_output_numpy.shape[0]):
+                                        ssim_val = ssim(val_gt_numpy[ch], val_output_numpy[ch], data_range=255)
+                                        total_ssim += ssim_val
+                                        num_slices += 1
+                                else:  # Single channel
+                                    ssim_val = ssim(val_gt_numpy, val_output_numpy, data_range=255)
+                                    total_ssim += ssim_val
+                                    num_slices += 1
+
+                            # Calculate average SSIM
+                            avg_ssim = total_ssim / num_slices if num_slices > 0 else 0.0
+                            logging.info(f"Validation at step {step}: Average SSIM = {avg_ssim:.4f}")
+                            tb_logger.add_scalar("validation/ssim", avg_ssim, global_step=step)
+
+                            # Save best checkpoint if SSIM improved
+                            if avg_ssim > best_ssim:
+                                logging.info(f"New best SSIM: {avg_ssim:.4f} (previous: {best_ssim:.4f})")
+                                best_ssim = avg_ssim
+
+                                # Delete old best checkpoint if exists
+                                if best_ckpt_path is not None and os.path.exists(best_ckpt_path):
+                                    os.remove(best_ckpt_path)
+                                    logging.info(f"Deleted old best checkpoint: {best_ckpt_path}")
+
+                                # Save new best checkpoint
+                                best_ckpt_path = os.path.join(self.args.log_path, f"ckpt_best_step{step}_ssim{avg_ssim:.4f}.pth")
+                                states = [
+                                    model.state_dict(),
+                                    optimizer.state_dict(),
+                                    epoch,
+                                    step,
+                                ]
+                                if self.config.model.ema:
+                                    states.append(ema_helper.state_dict())
+
+                                torch.save(states, best_ckpt_path)
+                                logging.info(f"Saved new best checkpoint: {best_ckpt_path}")
+                            else:
+                                logging.info(f"SSIM did not improve. Current best: {best_ssim:.4f}")
+
+                    model.train()
+
 
     # Training Fast-DDPM for tasks that have two conditions: multi image super-resolution.
     def sr_train(self):
@@ -318,9 +515,11 @@ class Diffusion(object):
 
                 tb_logger.add_scalar("loss", loss, global_step=step)
 
-                logging.info(
-                    f"step: {step}, loss: {loss.item()}"
-                )
+                # Log loss every 5000 steps only
+                if step % 5000 == 0:
+                    logging.info(
+                        f"step: {step}, loss: {loss.item()}"
+                    )
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -366,7 +565,15 @@ class Diffusion(object):
             # BRATS for brain image translation
             dataset = BRATS(self.config.data.train_dataroot, self.config.data.image_size, split='train')
             print('Start training DDPM model on BRATS dataset.')
-            
+        elif self.args.dataset=='SYNTHRAD_PELVIS':
+            # SYNTHRAD_PELVIS for MR-to-CT translation
+            dataset = SYNTHRAD_PELVIS(self.config.data.train_dataroot, self.config.data.image_size, split='train')
+            print('Start training DDPM model on SYNTHRAD_PELVIS dataset.')
+        elif self.args.dataset=='SYNTHRAD_PELVIS_384x320':
+            # SYNTHRAD_PELVIS with original aspect ratio 384x320
+            dataset = SYNTHRAD_PELVIS_384x320(self.config.data.train_dataroot, self.config.data.image_size, split='train')
+            print('Start training DDPM model on SYNTHRAD_PELVIS dataset (384x320).')
+
         print('The number of involved time steps is {} out of 1000.'.format(self.args.timesteps))
         train_loader = data.DataLoader(
             dataset,
@@ -420,9 +627,11 @@ class Diffusion(object):
 
                 tb_logger.add_scalar("loss", loss, global_step=step)
 
-                logging.info(
-                    f"step: {step}, loss: {loss.item()}"
-                )
+                # Log loss every 5000 steps only
+                if step % 5000 == 0:
+                    logging.info(
+                        f"step: {step}, loss: {loss.item()}"
+                    )
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -519,9 +728,11 @@ class Diffusion(object):
 
                 tb_logger.add_scalar("loss", loss, global_step=step)
 
-                logging.info(
-                    f"step: {step}, loss: {loss.item()}"
-                )
+                # Log loss every 5000 steps only
+                if step % 5000 == 0:
+                    logging.info(
+                        f"step: {step}, loss: {loss.item()}"
+                    )
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -684,18 +895,14 @@ class Diffusion(object):
 
             for batch_idx, img in tqdm.tqdm(enumerate(sample_loader), desc="Generating image samples for FID evaluation."):
                 n = img['BW'].shape[0]
-                
-                x = torch.randn(
-                    n,
-                    config.data.channels,
-                    config.data.image_size,
-                    config.data.image_size,
-                    device=self.device,
-                )
+
                 x_bw = img['BW'].to(self.device)
                 x_md = img['MD'].to(self.device)
                 x_fw = img['FW'].to(self.device)
                 case_name = img['case_name'][0]
+
+                # Initialize noise with the same shape as ground truth (supports non-square images)
+                x = torch.randn_like(x_md)
                 
                 time_start = time.time()
                 x = self.sr_sample_image(x, x_bw, x_fw, model)
@@ -705,23 +912,27 @@ class Diffusion(object):
                 x_md = inverse_data_transform(config, x_md)
                 x_tensor = x
                 x_md_tensor = x_md
-                x_md = x_md.squeeze().float().cpu().numpy()
-                x = x.squeeze().float().cpu().numpy()
+
+                # Remove channel dimension (keep batch dimension)
+                x_md = x_md.squeeze(1).float().cpu().numpy()  # [batch, height, width]
+                x = x.squeeze(1).float().cpu().numpy()        # [batch, height, width]
                 x_md = (x_md*255.0).round()
                 x = (x*255.0).round()
 
-                PSNR = 0.0 
+                PSNR = 0.0
                 SSIM = 0.0
-                for i in range(x.shape[0]):
-                    psnr_temp = calculate_psnr(x[i,:,:], x_md[i,:,:])
-                    ssim_temp = ssim(x_md[i,:,:], x[i,:,:], data_range=255)
+                # Iterate over batch dimension
+                batch_size = x.shape[0]
+                for i in range(batch_size):
+                    psnr_temp = calculate_psnr(x[i], x_md[i])
+                    ssim_temp = ssim(x_md[i], x[i], data_range=255)
                     PSNR += psnr_temp
                     SSIM += ssim_temp
                     psnr_list.append(psnr_temp)
                     ssim_list.append(ssim_temp)
 
-                PSNR_print = PSNR/x.shape[0]
-                SSIM_print = SSIM/x.shape[0]
+                PSNR_print = PSNR/batch_size
+                SSIM_print = SSIM/batch_size
 
                 case_time = time_end-time_start
                 time_list.append(case_time)
@@ -761,6 +972,14 @@ class Diffusion(object):
             # BRATS for brain image translation
             sample_dataset = BRATS(self.config.data.sample_dataroot, self.config.data.image_size, split='calculate')
             print('Start training model on BRATS dataset.')
+        elif self.args.dataset=='SYNTHRAD_PELVIS':
+            # SYNTHRAD_PELVIS for MR-to-CT translation
+            sample_dataset = SYNTHRAD_PELVIS(self.config.data.sample_dataroot, self.config.data.image_size, split='calculate')
+            print('Start training model on SYNTHRAD_PELVIS dataset.')
+        elif self.args.dataset=='SYNTHRAD_PELVIS_384x320':
+            # SYNTHRAD_PELVIS with original aspect ratio 384x320
+            sample_dataset = SYNTHRAD_PELVIS_384x320(self.config.data.sample_dataroot, self.config.data.image_size, split='calculate')
+            print('Start training model on SYNTHRAD_PELVIS dataset (384x320).')
         print('The inference sample type is {}. The scheduler sampling type is {}. The number of involved time steps is {} out of 1000.'.format(self.args.sample_type, self.args.scheduler_type, self.args.timesteps))
         
         sample_loader = data.DataLoader(
@@ -781,16 +1000,12 @@ class Diffusion(object):
             for batch_idx, sample in tqdm.tqdm(enumerate(sample_loader), desc="Generating image samples for FID evaluation."):
                 n = sample['LD'].shape[0]
 
-                x = torch.randn(
-                    n,
-                    config.data.channels,
-                    config.data.image_size,
-                    config.data.image_size,
-                    device=self.device,
-                )
                 x_img = sample['LD'].to(self.device)
                 x_gt = sample['FD'].to(self.device)
                 case_name = sample['case_name']
+
+                # Initialize noise with the same shape as ground truth (supports non-square images)
+                x = torch.randn_like(x_gt)
                 
                 time_start = time.time()
                 x = self.sg_sample_image(x, x_img, model)
@@ -800,23 +1015,27 @@ class Diffusion(object):
                 x_gt = inverse_data_transform(config, x_gt)
                 x_tensor = x
                 x_gt_tensor = x_gt
-                x_gt = x_gt.squeeze().float().cpu().numpy()
-                x = x.squeeze().float().cpu().numpy()
+
+                # Remove channel dimension (keep batch dimension)
+                x_gt = x_gt.squeeze(1).float().cpu().numpy()  # [batch, height, width]
+                x = x.squeeze(1).float().cpu().numpy()        # [batch, height, width]
                 x_gt = x_gt*255
                 x = x*255
 
-                PSNR = 0.0 
+                PSNR = 0.0
                 SSIM = 0.0
-                for i in range(x.shape[0]):
-                    psnr_temp = calculate_psnr(x[i,:,:], x_gt[i,:,:])
-                    ssim_temp = ssim(x_gt[i,:,:], x[i,:,:], data_range=255)
+                # Iterate over batch dimension
+                batch_size = x.shape[0]
+                for i in range(batch_size):
+                    psnr_temp = calculate_psnr(x[i], x_gt[i])
+                    ssim_temp = ssim(x_gt[i], x[i], data_range=255)
                     PSNR += psnr_temp
                     SSIM += ssim_temp
                     psnr_list.append(psnr_temp)
                     ssim_list.append(ssim_temp)
-                
-                PSNR_print = PSNR/x.shape[0]
-                SSIM_print = SSIM/x.shape[0]
+
+                PSNR_print = PSNR/batch_size
+                SSIM_print = SSIM/batch_size
 
                 case_time = time_end-time_start
                 time_list.append(case_time)

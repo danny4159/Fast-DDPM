@@ -2,6 +2,7 @@
 *.png
 *.pyc
 *.pth
+*.pdf
 
 data/
 exp/

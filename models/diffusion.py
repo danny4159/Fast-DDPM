@@ -299,7 +299,12 @@ class Model(nn.Module):
                                         padding=1)
 
     def forward(self, x, t):
-        assert x.shape[2] == x.shape[3] == self.resolution
+        # Support both square and rectangular images
+        if isinstance(self.resolution, int):
+            # For backward compatibility with square images
+            if x.shape[2] == x.shape[3]:
+                assert x.shape[2] == self.resolution
+        # No assertion needed for rectangular images - they work fine
 
         # timestep embedding
         temb = get_timestep_embedding(t, self.ch)

@@ -8,6 +8,7 @@ import os
 import torch
 import numpy as np
 import torch.utils.tensorboard as tb
+from datetime import datetime
 
 from runners.diffusion import Diffusion
 
@@ -91,38 +92,31 @@ def parse_args_and_config():
     parser.add_argument("--sequence", action="store_true")
 
     args = parser.parse_args()
-    args.log_path = os.path.join(args.exp, "logs", args.doc)
+
+    # Generate timestamp for this run (only for training, not for sampling/testing)
+    if not args.test and not args.sample:
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        args.log_path = os.path.join(args.exp, "logs", args.doc, timestamp)
+    else:
+        # For sampling/testing, use the doc path directly (should include timestamp from training)
+        args.log_path = os.path.join(args.exp, "logs", args.doc)
 
     # parse config file
     with open(os.path.join("configs", args.config), "r") as f:
         config = yaml.safe_load(f)
     new_config = dict2namespace(config)
 
-    tb_path = os.path.join(args.exp, "tensorboard", args.doc)
+    if not args.test and not args.sample:
+        tb_path = os.path.join(args.exp, "tensorboard", args.doc, timestamp)
+    else:
+        tb_path = os.path.join(args.exp, "tensorboard", args.doc)
 
     #   No test No sampling No resume training
     if not args.test and not args.sample:
         if not args.resume_training:
-            if os.path.exists(args.log_path):
-                overwrite = False
-                if args.ni:
-                    overwrite = True
-                else:
-                    response = input("Folder already exists. Overwrite? (Y/N)")
-                    if response.upper() == "Y":
-                        overwrite = True
-
-                if overwrite:
-                    shutil.rmtree(args.log_path)
-                    shutil.rmtree(tb_path)
-                    os.makedirs(args.log_path)
-                    if os.path.exists(tb_path):
-                        shutil.rmtree(tb_path)
-                else:
-                    print("Folder exists. Program halted.")
-                    sys.exit(0)
-            else:
-                os.makedirs(args.log_path)
+            # Create timestamped directories (no need to check existence due to timestamp)
+            os.makedirs(args.log_path, exist_ok=True)
+            os.makedirs(tb_path, exist_ok=True)
 
             with open(os.path.join(args.log_path, "config.yml"), "w") as f:
                 yaml.dump(new_config, f, default_flow_style=False)
@@ -228,19 +222,19 @@ def main():
         if args.sample:
             if args.dataset=='PMUB':
                 runner.sr_sample()
-            elif args.dataset=='LDFDCT' or args.dataset=='BRATS':
+            elif args.dataset=='LDFDCT' or args.dataset=='BRATS' or args.dataset=='SYNTHRAD_PELVIS' or args.dataset=='SYNTHRAD_PELVIS_384x320':
                 runner.sg_sample()
             else:
-                raise Exception("This script only supports LDFDCT, BRATS and PMUB as sampling dataset. Feel free to add your own.")
+                raise Exception("This script only supports LDFDCT, BRATS, SYNTHRAD_PELVIS, SYNTHRAD_PELVIS_384x320 and PMUB as sampling dataset. Feel free to add your own.")
         elif args.test:
             runner.test()
         else:
             if args.dataset=='PMUB':
                 runner.sr_train()
-            elif args.dataset=='LDFDCT' or args.dataset=='BRATS':
+            elif args.dataset=='LDFDCT' or args.dataset=='BRATS' or args.dataset=='SYNTHRAD_PELVIS' or args.dataset=='SYNTHRAD_PELVIS_384x320':
                 runner.sg_train()
             else:
-                raise Exception("This script only supports LDFDCT, BRATS and PMUB as training dataset. Feel free to add your own.")
+                raise Exception("This script only supports LDFDCT, BRATS, SYNTHRAD_PELVIS, SYNTHRAD_PELVIS_384x320 and PMUB as training dataset. Feel free to add your own.")
     except Exception:
         logging.error(traceback.format_exc())
 
